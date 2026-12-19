@@ -1,0 +1,17 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+
+# Backend runtime data
+backend/dataset/
+backend/tmp_dataset.zip
+backend/*.log
+backend/saved_model/*.h5
+backend/saved_model/labels.json
+
+# Node (frontend has its own .gitignore too)
+node_modules/
+dist/
