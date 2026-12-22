@@ -4,6 +4,7 @@ import shutil
 import zipfile
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -19,7 +20,7 @@ DATASET_DIR = BASE_DIR / "dataset"
 SAVED_DIR = BASE_DIR / "saved_model"
 MODEL_PATH = SAVED_DIR / "best_model.h5"
 LABELS_PATH = SAVED_DIR / "labels.json"
-TRAIN_SCRIPT = BASE_DIR / "train.py"
+TRAIN_SCRIPT = BASE_DIR / "train_model.py"
 
 app = FastAPI(title="CamBrain Backend")
 
@@ -32,20 +33,35 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Keep a simple flag if training subprocess has been started and its PID
-training_process_info = {"pid": None, "started_at": None}
+# The running training subprocess (if any). Keeping the Popen handle lets us ask whether it
+# is still alive with poll(); os.kill(pid, 0) is not safe for that on Windows (it terminates the process).
+training_process_info = {"proc": None, "pid": None, "started_at": None, "returncode": None}
+
+
+def training_running() -> bool:
+    proc = training_process_info["proc"]
+    if proc is None:
+        return False
+    if proc.poll() is None:
+        return True
+    # finished: remember how it ended and clear the handle
+    training_process_info.update(proc=None, pid=None, returncode=proc.returncode)
+    return False
+
 
 @app.get("/status")
 def status():
+    running = training_running()
     model_exists = MODEL_PATH.exists()
-    labels = load_labels(LABELS_PATH) if model_exists else {}
+    labels = load_labels(str(LABELS_PATH)) if model_exists else {}
     return {
         "ok": True,
         "model_exists": model_exists,
         "labels": labels,
-        "training": training_process_info["pid"] is not None,
+        "training": running,
         "training_pid": training_process_info["pid"],
         "training_started_at": training_process_info["started_at"],
+        "last_training_returncode": training_process_info["returncode"],
     }
 
 @app.post("/upload-dataset")
@@ -81,7 +97,7 @@ async def upload_dataset(file: UploadFile = File(...)):
 @app.post("/train")
 def start_training(background: Optional[bool] = Form(True)):
     """
-    Start training by spawning train.py as separate process.
+    Start training by spawning train_model.py as separate process.
     Returns immediately with PID and path to logs.
     You can pass form field background=false if you want blocking behavior (not recommended).
     """
@@ -89,19 +105,12 @@ def start_training(background: Optional[bool] = Form(True)):
         raise HTTPException(status_code=500, detail=f"Train script not found: {TRAIN_SCRIPT}")
 
     # if a training process is already running, prevent duplicate
-    pid = training_process_info.get("pid")
-    if pid is not None:
-        # check if process still alive
-        try:
-            os.kill(pid, 0)
-            return JSONResponse(status_code=409, content={"ok": False, "message": "Training already running", "pid": pid})
-        except OSError:
-            # process dead; continue
-            training_process_info["pid"] = None
+    if training_running():
+        return JSONResponse(status_code=409, content={"ok": False, "message": "Training already running", "pid": training_process_info["pid"]})
 
     # build command (adjust parameters as desired)
     cmd = [
-        "python",
+        sys.executable,  # same Python (and venv) the API runs in
         str(TRAIN_SCRIPT),
         "--data_dir",
         str(DATASET_DIR),
@@ -123,8 +132,7 @@ def start_training(background: Optional[bool] = Form(True)):
         fout = open(out_log, "ab")
         ferr = open(err_log, "ab")
         proc = subprocess.Popen(cmd, stdout=fout, stderr=ferr)
-        training_process_info["pid"] = proc.pid
-        training_process_info["started_at"] = time.time()
+        training_process_info.update(proc=proc, pid=proc.pid, started_at=time.time(), returncode=None)
         return {"ok": True, "message": "Training started", "pid": proc.pid, "stdout": str(out_log), "stderr": str(err_log)}
     else:
         # blocking call — runs in this process (not recommended)
@@ -183,13 +191,13 @@ async def upload_model(file: UploadFile = File(...)):
 # Simple endpoint to stop training (best effort)
 @app.post("/stop-training")
 def stop_training():
-    pid = training_process_info.get("pid")
-    if pid is None:
+    if not training_running():
         return {"ok": False, "message": "No training process running"}
+    proc = training_process_info["proc"]
     try:
-        os.kill(pid, 9)
+        proc.kill()  # works on Windows and Linux
+        proc.wait(timeout=10)
     except Exception as e:
-        return {"ok": False, "message": f"Failed to kill process: {e}"}
-    training_process_info["pid"] = None
-    training_process_info["started_at"] = None
-    return {"ok": True, "message": f"Killed process {pid}"}
+        return {"ok": False, "message": f"Failed to stop process: {e}"}
+    training_process_info.update(proc=None, pid=None, started_at=None, returncode=proc.returncode)
+    return {"ok": True, "message": f"Stopped process {proc.pid}"}
